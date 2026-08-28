@@ -68,7 +68,7 @@ export function NewMissionForm({ onCreated }: { onCreated?: () => void }) {
         </Field>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Max budget" hint="USD">
-            <Input name="maxBudgetUsd" type="number" step="0.01" min="0.01" max="1000" required defaultValue="1.00" className="num" />
+            <Input name="maxBudgetUsd" type="number" step="0.001" min="0.001" max="1000" required defaultValue="1.00" className="num" />
           </Field>
           <Field label="Approval policy">
             <Select name="approvalPolicy" value={policy} onChange={(e) => setPolicy(e.target.value)}>
