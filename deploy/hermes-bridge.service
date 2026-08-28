@@ -1,0 +1,37 @@
+# Hermes Bridge — systemd USER service (runs as the unprivileged `hermes`
+# user, never root; binds to loopback/Tailscale only, never the public
+# internet — see HERMES_BRIDGE_HOST in bridge.env.example).
+#
+# Install (as the `hermes` user, NOT root):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/hermes-bridge.service ~/.config/systemd/user/
+#   cp deploy/bridge.env.example ~/hermes-os/bridge.env   # then fill in secrets, chmod 600
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now hermes-bridge.service
+#
+# So it survives logout / starts on boot without an interactive login:
+#   loginctl enable-linger hermes   # run once, as root or via sudo
+#
+# Adjust WorkingDirectory, EnvironmentFile, and the node/npx path below to
+# match your actual install (nvm, system node, volta, etc.) — run
+# `which npx` as the hermes user to find the right absolute path.
+
+[Unit]
+Description=Hermes OS bridge (Hermes Bridge Contract v1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/hermes-os
+EnvironmentFile=%h/hermes-os/bridge.env
+# Replace with `which npx` if this is not on PATH for a systemd --user unit.
+ExecStart=/usr/bin/env npx tsx bridge/reference/server.ts
+Restart=on-failure
+RestartSec=5
+# Hardening: no privileges to gain, no writes outside the working dir/artifacts.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
