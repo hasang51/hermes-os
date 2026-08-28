@@ -3,7 +3,7 @@ node_modules
 out
 data/*.db
 data/*.db-*
-data/artifacts
+data/*artifacts*
 *.tsbuildinfo
 next-env.d.ts
 .env
