@@ -42,6 +42,14 @@ export interface RunOutcome {
 
 export interface HermesRuntimeDriver {
   readonly name: string;
+  /**
+   * Advertised capabilities. "pause-resume" must only be listed when the
+   * driver can honestly halt the underlying runtime's progress — the bridge
+   * server refuses a pause control request for any driver that omits it,
+   * rather than silently accepting a pause it cannot deliver.
+   */
   readonly capabilities: string[];
   run(ch: RunChannel): Promise<RunOutcome>;
+  /** Optional connectivity probe for the bridge's own /v1/health. Must never throw. */
+  health?(): Promise<{ ok: boolean; detail?: string }>;
 }

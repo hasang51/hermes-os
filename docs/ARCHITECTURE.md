@@ -54,39 +54,50 @@ Events: `run.started`, `step.started`, `log`, `tool.call`, `tool.result`,
 
 ## Wiring the real Hermes
 
-Everything above is done. What remains is one file:
-`bridge/reference/runtimes/hermes-vps.ts`.
+Done: `bridge/reference/runtimes/hermes-vps.ts` is a real adapter for Hermes'
+native API (`POST /v1/runs`, `GET /v1/runs/:id/events` SSE, `POST .../approval`,
+`POST .../stop`, `GET /v1/capabilities`, `GET /v1/health`). Wire concerns
+(auth, timeouts, SSE parsing) live in `hermes-native-client.ts`; the driver
+only translates native events into Bridge Contract v1 events.
 
-To fill it in, I need these facts about the VPS. Run on the box and share:
+**Capability honesty.** The native API confirms `stop`, not `pause`/`resume`.
+The driver's `capabilities` array omits `"pause-resume"`, and
+`bridge/reference/server.ts`'s `/control` handler refuses a `pause` action for
+any driver that hasn't declared it (409) — the mission then fails closed with
+an honest error rather than a UI that claims a pause the real runtime never
+received. Use **Kill**, not Pause, on `hermes-vps` missions until true pause is
+confirmed via `/v1/capabilities` and implemented for real.
 
-```bash
-systemctl status hermes            # or: pm2 list / docker ps | grep -i hermes
-ls -la $HERMES_HOME                # the working dir; entrypoint + config
-tail -50 <hermes log file>         # what a line of Hermes output looks like
-```
+**Event-shape assumptions.** The exact native event `type` strings and the
+approval decision body field names were not confirmed at writing time — the
+driver's header comment lists every assumption and exactly where to fix it
+once confirmed (a single, isolated edit in `hermes-vps.ts` or
+`hermes-native-client.ts`; nothing else in the repo changes). An event that
+looks like an approval request but can't be safely parsed fails the run
+closed rather than skipping the gate; cost is only ever reported when Hermes
+emits a real number; artifacts are only ever recorded when a name plus real
+content or URL is present.
 
-and answer:
-
-1. **Start** — how do you kick off a task today besides Telegram? (a CLI, an
-   HTTP call, writing to a queue, sending itself a message?)
-2. **Events** — does Hermes emit structured lines (JSON) or prose? A 20-line
-   sample of a real run is enough.
-3. **Gate** — does Hermes have any "confirm before acting" hook today (it must,
-   if Telegram approves things), and what does it look like on the wire?
-4. **Usage** — does it report token counts or cost anywhere?
-5. **Artifacts** — where do outputs land on disk?
-
-With 1–5 the driver is ~150 lines and nothing else in the repo changes.
-
-Then, on the VPS:
+Deploy on the VPS:
 
 ```bash
 HERMES_BRIDGE_TOKEN=<long random>  HERMES_BRIDGE_DRIVER=hermes-vps \
-HERMES_HOME=/opt/hermes  npx tsx bridge/reference/server.ts
+HERMES_NATIVE_API_URL=http://127.0.0.1:<hermes-port> \
+HERMES_NATIVE_API_KEY=<API_SERVER_KEY> \
+npx tsx bridge/reference/server.ts
 ```
 
-Put it behind TLS, point `HERMES_BRIDGE_URL` at it, and verify with
-`npm run conformance` before trusting it with a mission.
+Put the bridge behind TLS (or reach it over Tailscale), point
+`HERMES_BRIDGE_URL` at it, and verify with `npm run conformance` before
+trusting it with a mission. `npm run bridge:ref` runs the `conformance` driver
+for local development; `HERMES_BRIDGE_DRIVER=hermes-vps` switches to the real
+adapter.
+
+Protocol-fixture tests for the adapter live in `tests/adapter/` — they exercise
+the real driver against a local fake server reproducing the assumed native
+shape. They prove the adapter's translation logic; they do not prove the real
+Hermes API matches the assumptions (only `npm run conformance` against the
+real bridge does that).
 
 ## Decisions and trade-offs
 

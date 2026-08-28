@@ -199,12 +199,18 @@ export async function handle(req: IncomingMessage, res: ServerResponse, driver: 
 
   if (path === "/v1/health" && req.method === "GET") {
     if (!authed(req)) return send(res, 401, { error: "unauthorized" });
+    // A driver-level health() probe (e.g. hermes-vps checking the native API)
+    // is informational only: the bridge itself is up either way, but a
+    // failed probe is surfaced rather than silently swallowed, since a green
+    // bridge health pill must not imply a reachable real runtime it never checked.
+    const runtimeHealth = driver.health ? await driver.health().catch((e) => ({ ok: false, detail: String(e) })) : undefined;
     return send(res, 200, {
       ok: true,
       runtime: driver.name,
       protocol: BRIDGE_PROTOCOL_VERSION,
       version: process.env.HERMES_BRIDGE_VERSION || "reference-1.0",
       capabilities: driver.capabilities,
+      ...(runtimeHealth ? { runtimeReachable: runtimeHealth.ok, runtimeDetail: runtimeHealth.detail } : {}),
     });
   }
 
@@ -273,6 +279,16 @@ export async function handle(req: IncomingMessage, res: ServerResponse, driver: 
     if (sub === "/control" && req.method === "POST") {
       const body = (await readBody(req)) as { action?: string; reason?: string };
       if (body.action === "pause") {
+        // CAPABILITY HONESTY: fail closed rather than accept a pause the
+        // driver cannot actually deliver (e.g. hermes-vps, where the native
+        // API confirms only `stop`). A silent 200 here would let the state
+        // machine mark the mission "paused" while the real runtime keeps
+        // running unattended — exactly the false claim this guards against.
+        if (!driver.capabilities.includes("pause-resume")) {
+          return send(res, 409, {
+            error: `runtime "${driver.name}" does not support pause/resume (only: ${driver.capabilities.join(", ")}); use cancel instead`,
+          });
+        }
         run.pause();
         run.status = "paused";
       } else if (body.action === "resume") {
