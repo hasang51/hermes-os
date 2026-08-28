@@ -31,7 +31,7 @@ export const RISK_TONE: Record<RiskTier, Tone> = { low: "neutral", medium: "warn
 
 export function RiskPill({ tier }: { tier: RiskTier }) {
   return (
-    <Badge tone={RISK_TONE[tier]} className="uppercase tracking-wider">
+    <Badge tone={RISK_TONE[tier]} className="shrink-0 whitespace-nowrap uppercase tracking-wider">
       {tier} risk
     </Badge>
   );

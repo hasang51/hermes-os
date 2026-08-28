@@ -78,7 +78,7 @@ export function OutcomeProof({ proof, artifacts }: { proof: Proof; artifacts: Ar
 
 function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
-    <div className="grid grid-cols-[118px_1fr] gap-3">
+    <div className="grid grid-cols-[132px_1fr] gap-3">
       <span className="pt-px text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-faint">{label}</span>
       <span className={`text-[12.5px] leading-relaxed break-words text-ink-dim ${mono ? "num" : ""}`}>{value}</span>
     </div>
