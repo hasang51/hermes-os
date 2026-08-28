@@ -16,6 +16,12 @@ import type { HermesRuntimeDriver, RunChannel } from "./runtime";
 import { loadDriver } from "./drivers";
 
 const PORT = Number(process.env.HERMES_BRIDGE_PORT || 8787);
+// SECURITY: Node's http.Server.listen(port) with no host binds to ALL
+// interfaces by default. The bridge carries the native Hermes API key and
+// the power to approve real side effects, so it must never be reachable
+// from the public internet. Default to loopback; a VPS reachable over
+// Tailscale sets this to its Tailscale IP (`tailscale ip -4`), never 0.0.0.0.
+const HOST = process.env.HERMES_BRIDGE_HOST || "127.0.0.1";
 const TOKEN = process.env.HERMES_BRIDGE_TOKEN || "";
 const DRIVER_NAME = process.env.HERMES_BRIDGE_DRIVER || "conformance";
 
@@ -311,13 +317,13 @@ export async function handle(req: IncomingMessage, res: ServerResponse, driver: 
   return send(res, 404, { error: "not found" });
 }
 
-export async function start(port = PORT) {
+export async function start(port = PORT, host = HOST) {
   const driver = await loadDriver(DRIVER_NAME);
   const server = createServer((req, res) => {
     handle(req, res, driver).catch((err) => send(res, 500, { error: err instanceof Error ? err.message : String(err) }));
   });
-  await new Promise<void>((r) => server.listen(port, r));
-  console.log(`[hermes-bridge] driver=${driver.name} protocol=${BRIDGE_PROTOCOL_VERSION} listening on :${port}`);
+  await new Promise<void>((r) => server.listen(port, host, r));
+  console.log(`[hermes-bridge] driver=${driver.name} protocol=${BRIDGE_PROTOCOL_VERSION} listening on ${host}:${port}`);
   return server;
 }
 

@@ -33,13 +33,28 @@
  *   "pause-resume" to the array below and implement it for real — do not
  *   flip it on speculatively.
  *
- * EVENT TYPE ASSUMPTIONS:
- *   The exact native event `type` strings were not confirmed at the time this
- *   was written. TYPE_MAP below lists every string this driver currently
- *   recognises, matched case-insensitively. Anything else is logged verbatim
- *   (never dropped silently) so a real run immediately shows what to add.
- *   An event whose type contains "approval" but fails strict validation is
- *   fail-closed: the run throws rather than skip an unverifiable gate.
+ * EVENT SHAPES — CONFIRMED against the real VPS:
+ *   The discriminator key is `event`, NOT `type` (e.g.
+ *   `{"event":"message.delta","run_id":"...","timestamp":...,"delta":"H"}`).
+ *   Confirmed event names: `message.delta` (a streaming text chunk — buffered
+ *   here and flushed as one log line, since a real run streams one per
+ *   character/token and a bridge event per delta would flood the timeline),
+ *   `reasoning.available` (a complete text, logged directly), `run.completed`
+ *   (terminal success; carries `output` and an optional `usage` object with
+ *   `input_tokens`/`output_tokens` — no cost field observed). Every event
+ *   also carries `run_id` and `timestamp`, which is why plain content-hash
+ *   dedup below is safe: two genuinely distinct events essentially never
+ *   share a byte-identical payload once `timestamp` is included.
+ *
+ *   No approval-shaped event has been observed yet — the heuristic detection
+ *   below (APPROVAL_TYPES / a "approval" substring / an explicit
+ *   requires_approval-style flag) is a guess, informed by the confirmed
+ *   `noun.verb_or_state` naming convention (`message.delta`,
+ *   `reasoning.available`), kept as a safety net. An event that LOOKS like an
+ *   approval but fails strict validation is fail-closed: the run throws
+ *   rather than skip an unverifiable gate. Anything unrecognised entirely is
+ *   logged verbatim (never dropped silently) so a real run immediately shows
+ *   what to add.
  */
 import { createHash } from "node:crypto";
 import type { HermesRuntimeDriver, RunChannel } from "../runtime";
@@ -64,16 +79,26 @@ const BACKOFF_MS = 1_500;
  */
 class FailClosedError extends Error {}
 
+// "run.completed" is CONFIRMED; the flat/alternate spellings are kept as a
+// defensive fallback only — they have not been observed.
 const TERMINAL_SUCCESS = new Set(["run.completed", "completed", "succeeded", "success", "done"]);
 const TERMINAL_FAILURE = new Set(["run.failed", "failed", "error", "run_error"]);
 const TERMINAL_STOPPED = new Set(["run.stopped", "stopped", "cancelled", "canceled", "run.cancelled"]);
+// Unconfirmed — no approval event has been observed on the real API yet.
 const APPROVAL_TYPES = new Set(["approval.requested", "approval_request", "approval_requested", "needs_approval", "approval"]);
 const TOOL_CALL_TYPES = new Set(["tool_call", "tool.call", "tool_use", "action.requested", "action_requested"]);
 const TOOL_RESULT_TYPES = new Set(["tool_result", "tool.result", "tool_output", "action.result"]);
+// "usage" as a standalone event is unconfirmed; the real API embeds usage
+// inside `run.completed` instead (handled separately — see reportUsageIfPresent).
 const USAGE_TYPES = new Set(["usage", "token_usage", "cost", "usage.updated"]);
 const ARTIFACT_TYPES = new Set(["artifact", "file", "output_file", "artifact.created"]);
 const MESSAGE_TYPES = new Set(["message", "assistant_message", "text", "output_text"]);
 const STEP_TYPES = new Set(["step", "status", "progress"]);
+// CONFIRMED real event names.
+const DELTA_TYPES = new Set(["message.delta"]);
+const REASONING_TYPES = new Set(["reasoning.available"]);
+/** Above this many buffered characters, flush early rather than grow unbounded on a runaway stream. */
+const DELTA_BUFFER_FLUSH_THRESHOLD = 4_000;
 
 function low(s: unknown): string {
   return typeof s === "string" ? s.toLowerCase() : "";
@@ -146,6 +171,10 @@ class RunState {
   seen = new Set<string>();
   emittedArtifacts = new Set<string>();
   loggedNoCost = false;
+  /** Buffered `message.delta` chunks not yet flushed to a log line. */
+  deltaBuffer = "";
+  /** Everything streamed so far — used as an honest summary fallback when Hermes gives none. */
+  accumulatedText = "";
 }
 
 export const hermesVpsDriver: HermesRuntimeDriver = {
@@ -180,7 +209,12 @@ export const hermesVpsDriver: HermesRuntimeDriver = {
       model: cfg.model,
       provider: cfg.provider,
     });
-    ch.emit({ kind: "tool.result", tool: "hermes.runs.start", ok: true, summary: `native run_id=${started.run_id} status=${started.status}` });
+    ch.emit({
+      kind: "tool.result",
+      tool: "hermes.runs.start",
+      ok: true,
+      summary: `native run_id=${started.run_id}${started.status ? ` status=${started.status}` : ""}`,
+    });
     ch.log(`native Hermes run ${started.run_id} started for session ${ch.runId}`, "info");
 
     const nativeRunId = started.run_id;
@@ -216,12 +250,32 @@ export const hermesVpsDriver: HermesRuntimeDriver = {
           if (typeof raw !== "object" || raw === null) continue;
           const obj = raw as Record<string, unknown>;
 
+          // Discriminator is `event` on the real API, checked first; the
+          // others are defensive fallbacks that have not been observed.
+          const type = pickString(obj, "event", "type", "event_type", "kind") ?? frame.event ?? "";
+          const typeLc = low(type);
+
+          // message.delta streams one chunk (often one character) at a time.
+          // A reconnect replaying earlier deltas would only ever duplicate
+          // display text, never money or a side effect, so — unlike every
+          // other event kind below — these are exempt from the seen-set
+          // dedup: applying the same short chunk twice is a cosmetic risk,
+          // silently dropping a legitimately repeated chunk (e.g. the two
+          // "l"s in "will") by mistaking it for a duplicate is not.
+          if (DELTA_TYPES.has(typeLc)) {
+            const chunk = pickString(obj, "delta", "text", "content") ?? "";
+            state.deltaBuffer += chunk;
+            if (state.deltaBuffer.length > DELTA_BUFFER_FLUSH_THRESHOLD) await flushDeltaBuffer(ch, state);
+            continue;
+          }
+
           const fp = frameFingerprint(frame, obj);
           if (state.seen.has(fp)) continue; // reconnect replay — already applied
           state.seen.add(fp);
 
-          const type = pickString(obj, "type", "event_type", "kind") ?? frame.event ?? "";
-          const typeLc = low(type);
+          // Every other event kind is infrequent and field-rich, so keep any
+          // streamed text in chronological order ahead of it.
+          await flushDeltaBuffer(ch, state);
 
           if (ch.cancelled()) {
             await stopSafely(client, nativeRunId, "cancelled by Hermes OS");
@@ -229,7 +283,8 @@ export const hermesVpsDriver: HermesRuntimeDriver = {
           }
 
           if (TERMINAL_SUCCESS.has(typeLc)) {
-            terminal = { kind: "success", ...extractOutcome(obj) };
+            reportUsageIfPresent(ch, obj.usage, state);
+            terminal = { kind: "success", ...extractOutcome(obj, state.accumulatedText) };
             break reconnectLoop;
           }
           if (TERMINAL_FAILURE.has(typeLc)) {
@@ -238,7 +293,7 @@ export const hermesVpsDriver: HermesRuntimeDriver = {
             break reconnectLoop;
           }
           if (TERMINAL_STOPPED.has(typeLc)) {
-            terminal = { kind: "stopped", ...extractOutcome(obj) };
+            terminal = { kind: "stopped", ...extractOutcome(obj, state.accumulatedText) };
             break reconnectLoop;
           }
 
@@ -265,23 +320,18 @@ export const hermesVpsDriver: HermesRuntimeDriver = {
           }
 
           if (USAGE_TYPES.has(typeLc)) {
-            const costUsd = pickNumber(obj, "cost_usd", "usd", "cost");
-            const tokensIn = pickNumber(obj, "tokens_in", "input_tokens", "prompt_tokens");
-            const tokensOut = pickNumber(obj, "tokens_out", "output_tokens", "completion_tokens");
-            if (typeof costUsd === "number") {
-              ch.usage(costUsd, tokensIn ?? 0, tokensOut ?? 0);
-            } else if (!state.loggedNoCost) {
-              state.loggedNoCost = true;
-              ch.log(
-                "Hermes reported token usage without a cost figure; budget tracking will not reflect real spend for this run.",
-                "warn",
-              );
-            }
+            reportUsageIfPresent(ch, obj, state);
             continue;
           }
 
           if (ARTIFACT_TYPES.has(typeLc)) {
             emitArtifactIfVerifiable(ch, obj, state);
+            continue;
+          }
+
+          if (REASONING_TYPES.has(typeLc)) {
+            const text = pickString(obj, "text", "message", "content") ?? "";
+            if (text) ch.log(`[reasoning] ${text}`, "info");
             continue;
           }
 
@@ -307,7 +357,8 @@ export const hermesVpsDriver: HermesRuntimeDriver = {
         if (terminal === null) {
           attempt += 1;
           if (attempt > MAX_RECONNECTS) {
-            terminal = await pollFinalStatus(client, nativeRunId);
+            await flushDeltaBuffer(ch, state);
+            terminal = await pollFinalStatus(client, nativeRunId, state.accumulatedText);
             break reconnectLoop;
           }
           ch.log(`native event stream ended without a terminal event; reconnecting (attempt ${attempt}/${MAX_RECONNECTS})`, "warn");
@@ -471,18 +522,58 @@ function emitArtifactIfVerifiable(ch: RunChannel, obj: Record<string, unknown>, 
   });
 }
 
-function extractOutcome(obj: Record<string, unknown>): { summary: string; result: string; metricAchieved: boolean } {
+/**
+ * `summary` has no equivalent field in the confirmed real payload (only
+ * `output`), so fall back to whatever text was actually streamed via
+ * message.delta — real content Hermes really sent, never invented — rather
+ * than leave it blank or synthesize wording.
+ */
+function extractOutcome(
+  obj: Record<string, unknown>,
+  fallbackSummary = "",
+): { summary: string; result: string; metricAchieved: boolean } {
   return {
-    summary: pickString(obj, "summary", "message", "final_message") ?? "",
-    result: pickString(obj, "result", "output", "final_output") ?? "",
+    summary: pickString(obj, "summary", "message", "final_message") ?? fallbackSummary,
+    result: pickString(obj, "output", "result", "final_output") ?? "",
     metricAchieved: pickBool(obj, "metric_achieved", "success", "goal_met") ?? false,
   };
 }
 
-async function pollFinalStatus(client: NativeClient, nativeRunId: string): Promise<TerminalOutcome> {
+/**
+ * Report usage only when Hermes gives a real number. The confirmed real
+ * shape (`run.completed.usage = {input_tokens, output_tokens}`) has no cost
+ * field at all — that is reported as a one-time warning, never estimated.
+ */
+function reportUsageIfPresent(ch: RunChannel, usage: unknown, state: RunState) {
+  if (typeof usage !== "object" || usage === null) return;
+  const obj = usage as Record<string, unknown>;
+  const costUsd = pickNumber(obj, "cost_usd", "usd", "cost");
+  const tokensIn = pickNumber(obj, "tokens_in", "input_tokens", "prompt_tokens");
+  const tokensOut = pickNumber(obj, "tokens_out", "output_tokens", "completion_tokens");
+  if (typeof costUsd === "number") {
+    ch.usage(costUsd, tokensIn ?? 0, tokensOut ?? 0);
+  } else if ((typeof tokensIn === "number" || typeof tokensOut === "number") && !state.loggedNoCost) {
+    state.loggedNoCost = true;
+    ch.log(
+      "Hermes reported token usage without a cost figure; budget tracking will not reflect real spend for this run.",
+      "warn",
+    );
+  }
+}
+
+/** Flushes buffered message.delta text as one log line, in chronological order relative to other events. */
+async function flushDeltaBuffer(ch: RunChannel, state: RunState) {
+  if (!state.deltaBuffer) return;
+  await ch.gate();
+  ch.log(state.deltaBuffer, "info");
+  state.accumulatedText += state.deltaBuffer;
+  state.deltaBuffer = "";
+}
+
+async function pollFinalStatus(client: NativeClient, nativeRunId: string, fallbackSummary = ""): Promise<TerminalOutcome> {
   const snapshot = await client.getRun(nativeRunId);
   const status = low(snapshot.status);
-  if (TERMINAL_SUCCESS.has(status)) return { kind: "success", ...extractOutcome(snapshot) };
+  if (TERMINAL_SUCCESS.has(status)) return { kind: "success", ...extractOutcome(snapshot, fallbackSummary) };
   if (TERMINAL_FAILURE.has(status)) {
     return {
       kind: "failure",

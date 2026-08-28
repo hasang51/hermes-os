@@ -8,13 +8,24 @@
  * native Hermes wire shapes, and `hermes-vps.ts` is the one place that
  * translates them into Bridge Contract v1 events.
  *
- * ASSUMPTIONS — confirm against the real VPS and adjust here only:
+ * CONFIRMED against the real VPS (see docs/ARCHITECTURE.md):
+ *   - POST /v1/runs takes `{input, session_id}` and returns `{run_id, ...}`
+ *     with no `status` field observed — NativeStartResponseSchema treats
+ *     `status` as optional accordingly.
+ *   - GET /v1/runs/:id/events is SSE; each frame's JSON payload keys its
+ *     discriminator as `event` (e.g. `message.delta`, `reasoning.available`,
+ *     `run.completed`), not `type`. Every event also carries `run_id` and
+ *     `timestamp`.
+ *   - GET /v1/runs/:id returns `{object:"hermes.run", run_id, status, ...}`.
+ *
+ * STILL UNCONFIRMED — adjust here only, once verified:
  *   - Auth: sent as both `Authorization: Bearer <key>` and `X-API-Key: <key>`
  *     since the exact scheme Hermes reads was not confirmed. Drop the one
  *     that turns out to be unused once verified with curl.
- *   - Approval decision body field names (`approval_id` / `choice`) are our
- *     best-guess based on "approval choices: once, session, always, deny".
- *     If the real API rejects a decision call, the error message from
+ *   - Approval event shape and decision body field names (`approval_id` /
+ *     `choice`) are our best-guess based on "approval choices: once,
+ *     session, always, deny" — no approval event has been observed yet. If
+ *     the real API rejects a decision call, the error message from
  *     `sendApproval` will include the exact HTTP status/body Hermes returned
  *     so the correct field names can be read off directly and fixed here.
  *
@@ -114,10 +125,17 @@ async function request<T>(
 
 /* -------------------------------------------------------------- schemas */
 
-export const NativeStartResponseSchema = z.object({
-  status: z.string(),
-  run_id: z.string().min(1),
-});
+/**
+ * CONFIRMED against the real VPS: POST /v1/runs returns `{"run_id":"run_...",
+ * ...}` with no `status` field in the observed response — make it optional
+ * rather than fail the very first call of every real run.
+ */
+export const NativeStartResponseSchema = z
+  .object({
+    run_id: z.string().min(1),
+    status: z.string().optional(),
+  })
+  .passthrough();
 export type NativeStartResponse = z.infer<typeof NativeStartResponseSchema>;
 
 /** Shape beyond `run_id`/`status` is unconfirmed; accept anything else. */

@@ -68,30 +68,40 @@ an honest error rather than a UI that claims a pause the real runtime never
 received. Use **Kill**, not Pause, on `hermes-vps` missions until true pause is
 confirmed via `/v1/capabilities` and implemented for real.
 
-**Event-shape assumptions.** The exact native event `type` strings and the
-approval decision body field names were not confirmed at writing time — the
-driver's header comment lists every assumption and exactly where to fix it
-once confirmed (a single, isolated edit in `hermes-vps.ts` or
-`hermes-native-client.ts`; nothing else in the repo changes). An event that
-looks like an approval request but can't be safely parsed fails the run
-closed rather than skipping the gate; cost is only ever reported when Hermes
-emits a real number; artifacts are only ever recorded when a name plus real
-content or URL is present.
+**Event shapes — confirmed against the real VPS.** The discriminator key is
+`event`, not `type` (e.g. `{"event":"message.delta","delta":"H"}`). Confirmed
+events: `message.delta` (a streaming chunk, buffered and flushed as one log
+line rather than one bridge event per character), `reasoning.available` (a
+complete text, logged directly), `run.completed` (terminal; carries `output`
+and an optional `usage` object with `input_tokens`/`output_tokens` — no cost
+field observed, so cost is never reported for a real run today, only a
+one-time warning). `POST /v1/runs` returns `{run_id, ...}` with no `status`
+field observed. No approval-shaped event has been observed yet — the
+heuristic detection remains a safety net and fails the run closed rather than
+skip an unverifiable gate; cost is only ever reported when Hermes emits a
+real number; artifacts are only ever recorded when a name plus real content
+or URL is present. `hermes-vps.ts`'s header comment is the single place
+listing exactly what's confirmed vs. still guessed.
 
-Deploy on the VPS:
+**Deploy on the VPS** as the unprivileged `hermes` user — see `deploy/` for a
+systemd user service and a filled-in env template. In short:
 
 ```bash
-HERMES_BRIDGE_TOKEN=<long random>  HERMES_BRIDGE_DRIVER=hermes-vps \
-HERMES_NATIVE_API_URL=http://127.0.0.1:<hermes-port> \
-HERMES_NATIVE_API_KEY=<API_SERVER_KEY> \
-npx tsx bridge/reference/server.ts
+cp deploy/bridge.env.example ~/hermes-os/bridge.env   # fill in the two secrets
+chmod 600 ~/hermes-os/bridge.env
+cp deploy/hermes-bridge.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hermes-bridge.service
 ```
 
-Put the bridge behind TLS (or reach it over Tailscale), point
-`HERMES_BRIDGE_URL` at it, and verify with `npm run conformance` before
-trusting it with a mission. `npm run bridge:ref` runs the `conformance` driver
-for local development; `HERMES_BRIDGE_DRIVER=hermes-vps` switches to the real
-adapter.
+`HERMES_BRIDGE_HOST` defaults to `127.0.0.1` — Node's `server.listen(port)`
+with no host binds every interface, so the bridge would otherwise be reachable
+from the public internet. Set it to the VPS's Tailscale IP (`tailscale ip -4`)
+so Hermes OS can reach it from elsewhere on the tailnet; never `0.0.0.0`.
+
+Verify with `npm run conformance` before trusting the bridge with a mission.
+`npm run bridge:ref` runs the `conformance` driver for local development;
+`HERMES_BRIDGE_DRIVER=hermes-vps` switches to the real adapter.
 
 Protocol-fixture tests for the adapter live in `tests/adapter/` — they exercise
 the real driver against a local fake server reproducing the assumed native
